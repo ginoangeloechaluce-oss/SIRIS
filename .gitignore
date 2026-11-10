@@ -1,0 +1,38 @@
+# Environment files and secrets
+.env
+.env.*
+**/.env
+**/.env.*
+!/.env.example
+!**/.env.example
+
+# Dependencies
+**/vendor/
+**/node_modules/
+
+# Generated frontend assets
+**/public/build/
+**/public/hot
+
+# Runtime files, logs, and caches
+**/storage/logs/*
+**/storage/framework/cache/*
+**/storage/framework/sessions/*
+**/storage/framework/views/*
+**/bootstrap/cache/*
+**/storage/*.key
+
+# PHPUnit generated files
+**/.phpunit.cache
+**/.phpunit.result.cache
+
+# Local databases and database exports
+*.sqlite
+*.sqlite3
+*.dump
+
+# IDE and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
