@@ -1,0 +1,77 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+    working_dir: /var/www
+    volumes:
+      - ./backend:/var/www
+      - backend_vendor:/var/www/vendor
+      - backend_storage:/var/www/storage
+      - backend_bootstrap_cache:/var/www/bootstrap/cache
+    environment:
+      APP_NAME: SIRIS
+      APP_ENV: local
+      APP_DEBUG: "true"
+      APP_URL: http://localhost:${APP_PORT:-8080}
+      DB_CONNECTION: mysql
+      DB_HOST: mariadb
+      DB_PORT: "3306"
+      DB_DATABASE: ${MARIADB_DATABASE:?MARIADB_DATABASE must be set in root .env}
+      DB_USERNAME: ${MARIADB_USER:?MARIADB_USER must be set in root .env}
+      DB_PASSWORD: ${MARIADB_PASSWORD:?MARIADB_PASSWORD must be set in root .env}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    networks:
+      - app_net
+      - db_net
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.30.6-alpine
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:80"
+    volumes:
+      - ./backend:/var/www:ro
+      - backend_storage:/var/www/storage:ro
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_started
+    networks:
+      - frontend
+      - app_net
+    restart: unless-stopped
+
+  mariadb:
+    image: mariadb:11.8.9
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?MARIADB_ROOT_PASSWORD must be set in root .env}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:?MARIADB_DATABASE must be set in root .env}
+      MARIADB_USER: ${MARIADB_USER:?MARIADB_USER must be set in root .env}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?MARIADB_PASSWORD must be set in root .env}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks:
+      - db_net
+    restart: unless-stopped
+
+networks:
+  frontend: {}
+  app_net:
+    internal: true
+  db_net:
+    internal: true
+
+volumes:
+  mariadb_data:
+  backend_vendor:
+  backend_storage:
+  backend_bootstrap_cache:
