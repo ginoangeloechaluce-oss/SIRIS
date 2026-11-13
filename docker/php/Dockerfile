@@ -4,21 +4,12 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         git \
         unzip \
-        libcurl4-openssl-dev \
-        libonig-dev \
-        libxml2-dev \
+        libicu-dev \
         libzip-dev \
     && docker-php-ext-install -j"$(nproc)" \
         bcmath \
-        curl \
-        dom \
-        mbstring \
-        opcache \
+        intl \
         pdo_mysql \
-        simplexml \
-        xml \
-        xmlreader \
-        xmlwriter \
         zip \
     && rm -rf /var/lib/apt/lists/*
 
