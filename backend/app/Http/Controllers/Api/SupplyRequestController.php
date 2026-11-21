@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\InventoryItem;
+use App\Models\InventoryMovement;
 use App\Models\RequestStatusHistory;
 use App\Models\SupplyRequest;
 use App\Models\SupplyRequestItem;
@@ -188,4 +189,245 @@ class SupplyRequestController extends Controller
             ], 201);
         });
     }
+
+    /**
+     * Process a pending supply request as an Inventory Custodian.
+     *
+     * A release deducts all requested quantities and records inventory
+     * movements. Rejection and return for revision do not change stock.
+     */
+    public function decide(
+        Request $request,
+        SupplyRequest $supplyRequest
+    ): JsonResponse {
+        $decision = $request->input('decision');
+
+        $remarksRules = in_array(
+            $decision,
+            ['reject', 'return_for_revision'],
+            true
+        )
+            ? ['required', 'string', 'max:2000']
+            : ['nullable', 'string', 'max:2000'];
+
+        $validated = $request->validate([
+            'decision' => [
+                'required',
+                'string',
+                Rule::in([
+                    'release',
+                    'reject',
+                    'return_for_revision',
+                ]),
+            ],
+            'remarks' => $remarksRules,
+        ]);
+
+        return DB::transaction(function () use (
+            $request,
+            $supplyRequest,
+            $validated
+        ): JsonResponse {
+            // Reload and lock the request so concurrent processing attempts
+            // cannot both process the same pending request.
+            $lockedRequest = SupplyRequest::query()
+                ->whereKey($supplyRequest->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($lockedRequest->status !== 'pending') {
+                return response()->json([
+                    'message' => 'This request has already been processed and can no longer be changed.',
+                ], 409);
+            }
+
+            $requestItems = SupplyRequestItem::query()
+                ->where('supply_request_id', $lockedRequest->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            if ($requestItems->isEmpty()) {
+                return response()->json([
+                    'message' => 'The request has no items to process.',
+                ], 409);
+            }
+
+            $decision = $validated['decision'];
+            $inventoryItems = collect();
+
+            // Check every inventory balance before making any changes.
+            // If one line cannot be fulfilled, nothing will be deducted.
+            if ($decision === 'release') {
+                $inventoryIds = $requestItems
+                    ->pluck('inventory_item_id')
+                    ->unique()
+                    ->sort()
+                    ->values();
+
+                $inventoryItems = InventoryItem::query()
+                    ->whereIn('id', $inventoryIds)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
+                $unavailableItems = [];
+
+                foreach ($requestItems as $requestItem) {
+                    $inventoryItem = $inventoryItems->get(
+                        (int) $requestItem->inventory_item_id
+                    );
+
+                    if (
+                        $inventoryItem === null
+                        || ! $inventoryItem->is_active
+                    ) {
+                        $unavailableItems[] = [
+                            'stock_no' => $requestItem->stock_no_snapshot,
+                            'description' => $requestItem->item_description_snapshot,
+                            'reason' => $inventoryItem === null
+                                ? 'inventory_item_missing'
+                                : 'inventory_item_inactive',
+                        ];
+
+                        continue;
+                    }
+
+                    $available = (string) $inventoryItem->quantity_on_hand;
+                    $requested = (string) $requestItem->quantity_requested;
+
+                    if (bccomp($available, $requested, 2) < 0) {
+                        $unavailableItems[] = [
+                            'stock_no' => $requestItem->stock_no_snapshot,
+                            'description' => $requestItem->item_description_snapshot,
+                            'quantity_requested' => (float) $requested,
+                            'quantity_available' => (float) $available,
+                            'reason' => 'insufficient_stock',
+                        ];
+                    }
+                }
+
+                if ($unavailableItems !== []) {
+                    return response()->json([
+                        'message' => 'The request cannot be released because one or more items are unavailable or have insufficient stock. No inventory was changed.',
+                        'errors' => [
+                            'items' => $unavailableItems,
+                        ],
+                    ], 409);
+                }
+            }
+
+            $now = now();
+
+            // Only the release decision changes inventory quantities.
+            if ($decision === 'release') {
+                foreach ($requestItems as $requestItem) {
+                    $inventoryItem = $inventoryItems->get(
+                        (int) $requestItem->inventory_item_id
+                    );
+
+                    $quantity = (string) $requestItem->quantity_requested;
+                    $unitCost = (string) $inventoryItem->average_unit_cost;
+
+                    // Inventory balances are decimal values. BCMath avoids
+                    // binary floating-point arithmetic for stock calculations.
+                    $inventoryItem->quantity_on_hand = bcsub(
+                        (string) $inventoryItem->quantity_on_hand,
+                        $quantity,
+                        2
+                    );
+
+                    $inventoryItem->save();
+
+                    $requestItem->stock_available = true;
+                    $requestItem->quantity_issued = $quantity;
+                    $requestItem->save();
+
+                    // Preserve an auditable record of this stock movement.
+                    $movement = new InventoryMovement();
+                    $movement->inventoryItem()->associate($inventoryItem);
+                    $movement->supplyRequestItem()->associate($requestItem);
+                    $movement->performedBy()->associate($request->user());
+
+                    $movement->movement_type = 'release';
+                    $movement->quantity = $quantity;
+                    $movement->unit_cost = $unitCost;
+                    $movement->total_cost = bcmul(
+                        $quantity,
+                        $unitCost,
+                        2
+                    );
+                    $movement->occurred_at = $now;
+                    $movement->remarks =
+                        'Supply request ' . $lockedRequest->request_number
+                        . ' released.';
+
+                    $movement->save();
+                }
+            }
+
+            $newStatus = match ($decision) {
+                'release' => 'released',
+                'reject' => 'rejected',
+                'return_for_revision' => 'returned_for_revision',
+            };
+
+            $lockedRequest->status = $newStatus;
+
+            if ($decision === 'release') {
+                $lockedRequest->released_by_id = $request->user()->id;
+                $lockedRequest->released_at = $now;
+            }
+
+            $lockedRequest->save();
+
+            // Record who changed the status, when it happened, and why.
+            $history = new RequestStatusHistory();
+            $history->supplyRequest()->associate($lockedRequest);
+            $history->from_status = 'pending';
+            $history->to_status = $newStatus;
+            $history->changedBy()->associate($request->user());
+            $history->remarks = $validated['remarks']
+                ?? 'Request released.';
+            $history->changed_at = $now;
+            $history->save();
+
+            $lockedRequest->load('items');
+
+            $message = match ($decision) {
+                'release' => 'Supply request released successfully.',
+                'reject' => 'Supply request rejected.',
+                'return_for_revision' => 'Supply request returned for revision.',
+            };
+
+            return response()->json([
+                'message' => $message,
+                'data' => [
+                    'id' => $lockedRequest->id,
+                    'request_number' => $lockedRequest->request_number,
+                    'status' => $lockedRequest->status,
+                    'released_at' => $lockedRequest->released_at?->toISOString(),
+
+                    'items' => $lockedRequest->items
+                        ->map(static fn (
+                            SupplyRequestItem $item
+                        ): array => [
+                            'id' => $item->id,
+                            'stock_no' => $item->stock_no_snapshot,
+                            'description' => $item->item_description_snapshot,
+                            'quantity_requested' =>
+                                (float) $item->quantity_requested,
+                            'stock_available' => $item->stock_available,
+                            'quantity_issued' => $item->quantity_issued === null
+                                ? null
+                                : (float) $item->quantity_issued,
+                        ])
+                        ->values(),
+                ],
+            ]);
+        });
+    }
+
+
 }

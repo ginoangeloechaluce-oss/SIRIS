@@ -16,3 +16,10 @@ Route::get('/catalog', [SupplyCatalogController::class, 'index'])
 Route::post('/requests', [SupplyRequestController::class, 'store'])
     ->middleware(['auth:sanctum', 'role:requester'])
     ->name('requests.store');
+
+Route::patch('/requests/{supplyRequest}/decision', [
+    SupplyRequestController::class,
+    'decide',
+])
+    ->middleware(['auth:sanctum', 'role:inventory_custodian'])
+    ->name('requests.decision');
