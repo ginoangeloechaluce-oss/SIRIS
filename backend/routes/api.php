@@ -135,3 +135,9 @@ Route::get('/reports/monthly', [
 ])
     ->middleware(['auth:sanctum', 'active', 'role:inventory_custodian'])
     ->name('reports.monthly');
+Route::get('/reports/requests', [
+    ReportController::class,
+    'monthlyRequests',
+])
+    ->middleware(['auth:sanctum', 'active', 'role:inventory_custodian'])
+    ->name('reports.requests.monthly');

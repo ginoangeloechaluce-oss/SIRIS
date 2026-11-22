@@ -4,6 +4,8 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\InventoryItem;
+use App\Models\RequestStatusHistory;
+use App\Models\SupplyRequest;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -221,6 +223,219 @@ class ReportController extends Controller
                 ],
 
                 'items' => $reportItems,
+            ],
+        ]);
+    }
+
+    /**
+     * Generate a monthly supply-request activity report.
+     *
+     * Submission counts are based on the request creation date.
+     * Workflow activity is based on status-history timestamps.
+     *
+     * The current status of a request is reported as of report generation,
+     * not as a historical month-end status.
+     */
+    public function monthlyRequests(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'month' => [
+                'required',
+                'date_format:Y-m',
+            ],
+        ]);
+
+        $periodStart = CarbonImmutable::createFromFormat(
+            '!Y-m',
+            $validated['month'],
+            config('app.timezone')
+        );
+
+        $nextMonth = $periodStart->addMonth();
+
+        // Find requests originally submitted during the selected month.
+        $submittedRequests = SupplyRequest::query()
+            ->with('requester:id,name')
+            ->where(
+                'created_at',
+                '>=',
+                $periodStart->toDateTimeString()
+            )
+            ->where(
+                'created_at',
+                '<',
+                $nextMonth->toDateTimeString()
+            )
+            ->orderBy('created_at')
+            ->orderBy('id')
+            ->get();
+
+        // Load every status-history event recorded during the selected month.
+        // This includes activity on requests submitted in earlier months.
+        $historyEvents = RequestStatusHistory::query()
+            ->with([
+                'supplyRequest:id,request_number,requester_id,status,created_at',
+                'supplyRequest.requester:id,name',
+                'changedBy:id,name',
+            ])
+            ->where(
+                'changed_at',
+                '>=',
+                $periodStart->toDateTimeString()
+            )
+            ->where(
+                'changed_at',
+                '<',
+                $nextMonth->toDateTimeString()
+            )
+            ->orderBy('changed_at')
+            ->orderBy('id')
+            ->get();
+
+        // Count the current status of requests submitted in this month.
+        $currentStatusCounts = [
+            'pending' => 0,
+            'released' => 0,
+            'rejected' => 0,
+            'returned_for_revision' => 0,
+        ];
+
+        foreach ($submittedRequests as $submittedRequest) {
+            $status = (string) $submittedRequest->status;
+
+            if (! array_key_exists($status, $currentStatusCounts)) {
+                $currentStatusCounts[$status] = 0;
+            }
+
+            $currentStatusCounts[$status]++;
+        }
+
+        // Distinguish workflow transitions from initial submission events.
+        $transitionCounts = [
+            'released' => 0,
+            'rejected' => 0,
+            'returned_for_revision' => 0,
+            'resubmitted_after_revision' => 0,
+        ];
+
+        $statusChangeCount = $historyEvents
+            ->filter(
+                static fn (RequestStatusHistory $event): bool =>
+                    $event->from_status !== null
+            )
+            ->count();
+
+        $statusHistoryPayload = $historyEvents->map(
+            function (RequestStatusHistory $event) use (
+                &$transitionCounts
+            ): array {
+                $fromStatus = $event->from_status;
+                $toStatus = $event->to_status;
+
+                if ($fromStatus === null && $toStatus === 'pending') {
+                    // The initial submission creates the first pending event.
+                    $eventType = 'submitted';
+                } elseif (
+                    $fromStatus === 'returned_for_revision'
+                    && $toStatus === 'pending'
+                ) {
+                    $eventType = 'resubmitted_after_revision';
+                    $transitionCounts['resubmitted_after_revision']++;
+                } elseif (
+                    in_array(
+                        $toStatus,
+                        ['released', 'rejected', 'returned_for_revision'],
+                        true
+                    )
+                ) {
+                    $eventType = $toStatus;
+                    $transitionCounts[$toStatus]++;
+                } else {
+                    $eventType = 'status_changed';
+                }
+
+                $supplyRequest = $event->supplyRequest;
+                $requester = $supplyRequest?->requester;
+                $changedBy = $event->changedBy;
+
+                return [
+                    'id' => $event->id,
+                    'event_type' => $eventType,
+                    'request_id' => $event->supply_request_id,
+                    'request_number' => $supplyRequest?->request_number,
+
+                    'requester' => $requester === null
+                        ? null
+                        : [
+                            'id' => $requester->id,
+                            'name' => $requester->name,
+                        ],
+
+                    'from_status' => $fromStatus,
+                    'to_status' => $toStatus,
+
+                    'changed_by' => $changedBy === null
+                        ? null
+                        : [
+                            'id' => $changedBy->id,
+                            'name' => $changedBy->name,
+                        ],
+
+                    'remarks' => $event->remarks,
+                    'changed_at' => $event->changed_at?->toISOString(),
+                ];
+            }
+        )->values();
+
+        $requestsPayload = $submittedRequests->map(
+            static function (SupplyRequest $supplyRequest): array {
+                $requester = $supplyRequest->requester;
+
+                return [
+                    'id' => $supplyRequest->id,
+                    'request_number' => $supplyRequest->request_number,
+
+                    'requester' => $requester === null
+                        ? null
+                        : [
+                            'id' => $requester->id,
+                            'name' => $requester->name,
+                        ],
+
+                    'purpose' => $supplyRequest->purpose,
+
+                    // This is the current status when the report is generated.
+                    'current_status' => $supplyRequest->status,
+
+                    'submitted_at' => $supplyRequest->created_at?->toISOString(),
+                    'released_at' => $supplyRequest->released_at?->toISOString(),
+                ];
+            }
+        )->values();
+
+        return response()->json([
+            'message' => 'Monthly supply request report generated successfully.',
+
+            'data' => [
+                'month' => $validated['month'],
+                'period_start' => $periodStart->toDateString(),
+                'period_end' => $nextMonth
+                    ->subDay()
+                    ->toDateString(),
+                'generated_at' => now()->toISOString(),
+
+                'summary' => [
+                    'submitted_requests' => $submittedRequests->count(),
+                    'status_history_event_count' => $historyEvents->count(),
+                    'status_change_count' => $statusChangeCount,
+
+                    'workflow_transitions' => $transitionCounts,
+
+                    'current_status_of_submitted_requests' => $currentStatusCounts,
+                ],
+
+                'requests_submitted' => $requestsPayload,
+                'status_history_events' => $statusHistoryPayload,
             ],
         ]);
     }
