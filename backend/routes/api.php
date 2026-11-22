@@ -33,6 +33,16 @@ Route::get('/requests/pending', [
     ->middleware(['auth:sanctum', 'role:inventory_custodian'])
     ->name('requests.pending');
 
+Route::get('/requests/{supplyRequest}', [
+    SupplyRequestController::class,
+    'show',
+])
+    ->middleware([
+        'auth:sanctum',
+        'role:requester,inventory_custodian',
+    ])
+    ->name('requests.show');
+
 Route::patch('/requests/{supplyRequest}/decision', [
     SupplyRequestController::class,
     'decide',

@@ -553,4 +553,97 @@ class SupplyRequestController extends Controller
         ]);
     }
 
+    /**
+     * Show a supply request to its owner or an Inventory Custodian.
+     */
+    public function show(
+        Request $request,
+        SupplyRequest $supplyRequest
+    ): JsonResponse {
+        $user = $request->user();
+
+        // Requesters may view their own requests only.
+        // Return 404 to avoid disclosing another user's request existence.
+        if (
+            $user->role === 'requester'
+            && (int) $supplyRequest->requester_id !== (int) $user->id
+        ) {
+            return response()->json([
+                'message' => 'Supply request not found.',
+            ], 404);
+        }
+
+        // Load the related information needed by the details screen.
+        $supplyRequest->load([
+            'requester:id,name',
+            'releasedBy:id,name',
+            'items',
+            'statusHistories.changedBy:id,name',
+        ]);
+
+        return response()->json([
+            'data' => [
+                'id' => $supplyRequest->id,
+                'request_number' => $supplyRequest->request_number,
+                'purpose' => $supplyRequest->purpose,
+                'status' => $supplyRequest->status,
+                'submitted_at' =>
+                    $supplyRequest->created_at?->toISOString(),
+
+                'requester' => [
+                    'id' => $supplyRequest->requester->id,
+                    'name' => $supplyRequest->requester->name,
+                ],
+
+                'released_by' => $supplyRequest->releasedBy === null
+                    ? null
+                    : [
+                        'id' => $supplyRequest->releasedBy->id,
+                        'name' => $supplyRequest->releasedBy->name,
+                    ],
+
+                'released_at' =>
+                    $supplyRequest->released_at?->toISOString(),
+
+                'items' => $supplyRequest->items
+                    ->map(static fn (
+                        SupplyRequestItem $item
+                    ): array => [
+                        'stock_no' => $item->stock_no_snapshot,
+                        'description' =>
+                            $item->item_description_snapshot,
+                        'unit_of_measure' =>
+                            $item->unit_of_measure_snapshot,
+                        'quantity_requested' =>
+                            (float) $item->quantity_requested,
+                        'stock_available' => $item->stock_available,
+                        'quantity_issued' =>
+                            $item->quantity_issued === null
+                                ? null
+                                : (float) $item->quantity_issued,
+                        'remarks' => $item->remarks,
+                    ])
+                    ->values(),
+
+                'status_history' => $supplyRequest->statusHistories
+                    ->sortBy('changed_at')
+                    ->values()
+                    ->map(static fn ($history): array => [
+                        'from_status' => $history->from_status,
+                        'to_status' => $history->to_status,
+
+                        'changed_by' => $history->changedBy === null
+                            ? null
+                            : [
+                                'id' => $history->changedBy->id,
+                                'name' => $history->changedBy->name,
+                            ],
+
+                        'remarks' => $history->remarks,
+                        'changed_at' =>
+                            $history->changed_at?->toISOString(),
+                    ]),
+            ],
+        ]);
+    }
 }
