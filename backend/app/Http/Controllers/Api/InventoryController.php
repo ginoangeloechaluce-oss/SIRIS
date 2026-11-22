@@ -224,4 +224,123 @@ class InventoryController extends Controller
             $scale
         );
     }
-}
+    /**
+     * Record a stock disposal and reduce the inventory balance.
+     *
+     * The average unit cost remains unchanged. The inventory movement
+     * preserves the current average cost as its cost snapshot.
+     */
+    public function dispose(
+        Request $request,
+        InventoryItem $inventoryItem
+    ): JsonResponse {
+        $validated = $request->validate([
+            'quantity_disposed' => [
+                'required',
+                'numeric',
+                'decimal:0,2',
+                'gt:0',
+                'max:9999999999.99',
+            ],
+            'remarks' => [
+                'required',
+                'string',
+                'max:2000',
+            ],
+        ]);
+
+        return DB::transaction(function () use (
+            $request,
+            $inventoryItem,
+            $validated
+        ): JsonResponse {
+            // Lock the inventory row while checking and updating its balance.
+            $item = InventoryItem::query()
+                ->whereKey($inventoryItem->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $quantityToDispose = (string) $validated['quantity_disposed'];
+            $currentQuantity = (string) $item->quantity_on_hand;
+            $unitCost = (string) $item->average_unit_cost;
+
+            // Do not allow the disposal to create negative inventory.
+            if (bccomp($currentQuantity, $quantityToDispose, 2) < 0) {
+                return response()->json([
+                    'message' => 'The disposal quantity exceeds the current stock. No inventory was changed.',
+                ], 409);
+            }
+
+            // Value the disposal using the current average unit cost.
+            // The average unit cost itself will not be changed.
+            $totalCost = self::roundDecimal(
+                bcmul($quantityToDispose, $unitCost, 6),
+                2
+            );
+
+            // inventory_movements.total_cost is DECIMAL(14,2).
+            if (
+                bccomp(
+                    $totalCost,
+                    '999999999999.99',
+                    2
+                ) > 0
+            ) {
+                throw ValidationException::withMessages([
+                    'quantity_disposed' =>
+                        'The total disposal value exceeds the supported limit.',
+                ]);
+            }
+
+            $newQuantity = bcsub(
+                $currentQuantity,
+                $quantityToDispose,
+                2
+            );
+
+            $now = now();
+
+            // Update only the quantity. Keep the average unit cost unchanged.
+            $item->quantity_on_hand = $newQuantity;
+            $item->save();
+
+            // Record the disposal so the inventory history remains auditable.
+            $movement = new InventoryMovement();
+
+            $movement->inventoryItem()->associate($item);
+            $movement->performedBy()->associate($request->user());
+
+            $movement->movement_type = 'disposal';
+            $movement->quantity = $quantityToDispose;
+            $movement->unit_cost = $unitCost;
+            $movement->total_cost = $totalCost;
+            $movement->occurred_at = $now;
+            $movement->remarks = $validated['remarks'];
+            $movement->save();
+
+            $item->refresh();
+            $movement->refresh();
+
+            return response()->json([
+                'message' => 'Inventory disposal recorded successfully.',
+                'data' => [
+                    'inventory_item' => [
+                        'id' => $item->id,
+                        'stock_no' => $item->stock_no,
+                        'name' => $item->name,
+                        'quantity_on_hand' => $item->quantity_on_hand,
+                        'average_unit_cost' => $item->average_unit_cost,
+                    ],
+                    'movement' => [
+                        'id' => $movement->id,
+                        'movement_type' => $movement->movement_type,
+                        'quantity' => $movement->quantity,
+                        'unit_cost' => $movement->unit_cost,
+                        'total_cost' => $movement->total_cost,
+                        'occurred_at' => $movement->occurred_at?->toISOString(),
+                        'remarks' => $movement->remarks,
+                    ],
+                ],
+            ], 201);
+        });
+    }}

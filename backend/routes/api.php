@@ -31,3 +31,10 @@ Route::post('/inventory-items/{inventoryItem}/restocks', [
 ])
     ->middleware(['auth:sanctum', 'role:inventory_custodian'])
     ->name('inventory-items.restocks.store');
+
+Route::post('/inventory-items/{inventoryItem}/disposals', [
+    InventoryController::class,
+    'dispose',
+])
+    ->middleware(['auth:sanctum', 'role:inventory_custodian'])
+    ->name('inventory-items.disposals.store');
