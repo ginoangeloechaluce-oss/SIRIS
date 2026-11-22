@@ -189,6 +189,251 @@ class SupplyRequestController extends Controller
             ], 201);
         });
     }
+    /**
+     * Revise and resubmit a supply request returned for revision.
+     *
+     * Only the original requester may revise their request, and only while
+     * its status is returned_for_revision. Request changes, item changes,
+     * and status history are saved in one database transaction.
+     *
+     * This operation does not deduct or otherwise change inventory.
+     */
+    public function revise(
+        Request $request,
+        SupplyRequest $supplyRequest
+    ): JsonResponse {
+        $validated = $request->validate([
+            'purpose' => [
+                'required',
+                'string',
+                'max:2000',
+            ],
+
+            'items' => [
+                'required',
+                'array',
+                'min:1',
+            ],
+
+            'items.*.inventory_item_id' => [
+                'required',
+                'integer',
+                'distinct',
+                Rule::exists('inventory_items', 'id')
+                    ->where('is_active', true),
+            ],
+
+            'items.*.quantity_requested' => [
+                'required',
+                'numeric',
+                'decimal:0,2',
+                'gt:0',
+                'max:9999999999.99',
+            ],
+
+            'items.*.remarks' => [
+                'nullable',
+                'string',
+                'max:2000',
+            ],
+        ]);
+
+        $submittedItems = collect($validated['items']);
+
+        $itemIds = $submittedItems
+            ->pluck('inventory_item_id')
+            ->map(static fn ($id): int => (int) $id)
+            ->unique()
+            ->values();
+
+        return DB::transaction(function () use (
+            $request,
+            $supplyRequest,
+            $validated,
+            $submittedItems,
+            $itemIds
+        ): JsonResponse {
+            // Lock the request to protect its workflow state from
+            // concurrent processing or revision attempts.
+            $lockedRequest = SupplyRequest::query()
+                ->whereKey($supplyRequest->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            // Hide another user's request rather than revealing its status.
+            if (
+                (int) $lockedRequest->requester_id
+                !== (int) $request->user()->id
+            ) {
+                return response()->json([
+                    'message' => 'Supply request not found.',
+                ], 404);
+            }
+
+            // Only requests explicitly returned for revision are editable.
+            if ($lockedRequest->status !== 'returned_for_revision') {
+                return response()->json([
+                    'message' =>
+                        'Only requests returned for revision can be revised.',
+                ], 409);
+            }
+
+            // Lock the selected inventory records and recheck their status.
+            $inventoryItems = InventoryItem::query()
+                ->whereIn('id', $itemIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            if (
+                $inventoryItems->count() !== $itemIds->count()
+                || $inventoryItems->contains(
+                    static fn (InventoryItem $item): bool =>
+                        ! $item->is_active
+                )
+            ) {
+                throw ValidationException::withMessages([
+                    'items' =>
+                        'One or more selected supplies no longer exist or are inactive.',
+                ]);
+            }
+
+            // Lock the existing request lines before updating them.
+            $existingItems = SupplyRequestItem::query()
+                ->where('supply_request_id', $lockedRequest->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('inventory_item_id');
+
+            if ($existingItems->isEmpty()) {
+                return response()->json([
+                    'message' =>
+                        'The request has no items to revise.',
+                ], 409);
+            }
+
+            // Update the request header. Its ID, request number, and owner
+            // remain unchanged.
+            $lockedRequest->purpose = $validated['purpose'];
+
+            $requestedInventoryIds = $itemIds->all();
+
+            // Update existing lines, create newly selected lines, and refresh
+            // the item snapshots using the current active inventory catalog.
+            foreach ($submittedItems as $submittedItem) {
+                $inventoryItem = $inventoryItems->get(
+                    (int) $submittedItem['inventory_item_id']
+                );
+
+                $requestItem = $existingItems->get(
+                    (int) $inventoryItem->id
+                );
+
+                if ($requestItem === null) {
+                    $requestItem = new SupplyRequestItem();
+
+                    $requestItem->supplyRequest()->associate(
+                        $lockedRequest
+                    );
+                }
+
+                $requestItem->inventoryItem()->associate($inventoryItem);
+
+                $requestItem->quantity_requested =
+                    $submittedItem['quantity_requested'];
+
+                $requestItem->remarks =
+                    $submittedItem['remarks'] ?? null;
+
+                $requestItem->stock_no_snapshot =
+                    $inventoryItem->stock_no;
+
+                $description = $inventoryItem->name;
+
+                if (
+                    $inventoryItem->description !== null
+                    && $inventoryItem->description !== ''
+                ) {
+                    $description .= ' — ' . $inventoryItem->description;
+                }
+
+                $requestItem->item_description_snapshot = Str::limit(
+                    $description,
+                    255,
+                    ''
+                );
+
+                $requestItem->unit_of_measure_snapshot =
+                    $inventoryItem->unit_of_measure;
+
+                $requestItem->save();
+            }
+
+            // Remove lines that the requester omitted from the revised list.
+            // If a line has protected historical references, a database
+            // constraint failure rolls back the entire transaction.
+            foreach ($existingItems as $existingItem) {
+                if (
+                    ! in_array(
+                        (int) $existingItem->inventory_item_id,
+                        $requestedInventoryIds,
+                        true
+                    )
+                ) {
+                    $existingItem->delete();
+                }
+            }
+
+            // Return the request to the custodian's pending queue.
+            $lockedRequest->status = 'pending';
+            $lockedRequest->save();
+
+            // Preserve the previous status history and append a new event.
+            $history = new RequestStatusHistory();
+
+            $history->supplyRequest()->associate($lockedRequest);
+            $history->from_status = 'returned_for_revision';
+            $history->to_status = 'pending';
+            $history->changedBy()->associate($request->user());
+            $history->remarks = 'Request revised and resubmitted.';
+            $history->changed_at = now();
+            $history->save();
+
+            $lockedRequest->load('items');
+
+            return response()->json([
+                'message' =>
+                    'Supply request revised and resubmitted successfully.',
+                'data' => [
+                    'id' => $lockedRequest->id,
+                    'request_number' => $lockedRequest->request_number,
+                    'purpose' => $lockedRequest->purpose,
+                    'status' => $lockedRequest->status,
+                    'submitted_at' =>
+                        $lockedRequest->created_at?->toISOString(),
+
+                    'items' => $lockedRequest->items
+                        ->map(static fn (
+                            SupplyRequestItem $item
+                        ): array => [
+                            'inventory_item_id' =>
+                                $item->inventory_item_id,
+                            'stock_no' => $item->stock_no_snapshot,
+                            'description' =>
+                                $item->item_description_snapshot,
+                            'unit_of_measure' =>
+                                $item->unit_of_measure_snapshot,
+                            'quantity_requested' =>
+                                (float) $item->quantity_requested,
+                            'remarks' => $item->remarks,
+                        ])
+                        ->values(),
+                ],
+            ]);
+        });
+    }
 
     /**
      * Process a pending supply request as an Inventory Custodian.

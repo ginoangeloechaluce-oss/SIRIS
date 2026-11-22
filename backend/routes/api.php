@@ -19,6 +19,13 @@ Route::post('/requests', [SupplyRequestController::class, 'store'])
     ->middleware(['auth:sanctum', 'role:requester'])
     ->name('requests.store');
 
+Route::patch('/requests/{supplyRequest}', [
+    SupplyRequestController::class,
+    'revise',
+])
+    ->middleware(['auth:sanctum', 'role:requester'])
+    ->name('requests.revise');
+
 Route::get('/requests/mine', [
     SupplyRequestController::class,
     'mine',
