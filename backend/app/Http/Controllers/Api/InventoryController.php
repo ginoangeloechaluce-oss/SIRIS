@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\InventoryItem;
+use App\Models\InventoryItemStatusHistory;
 use App\Models\InventoryMovement;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -294,6 +295,91 @@ class InventoryController extends Controller
                     ],
                 ],
             ], 201);
+        });
+    }
+
+    /**
+     * Deactivate an inventory item without physically deleting it.
+     *
+     * The status change and audit record are saved in one transaction.
+     * Stock quantity, average unit cost, and movement history remain intact.
+     */
+    public function deactivate(
+        Request $request,
+        InventoryItem $inventoryItem
+    ): JsonResponse {
+        $validated = $request->validate([
+            'remarks' => [
+                'sometimes',
+                'nullable',
+                'string',
+                'max:2000',
+            ],
+        ]);
+
+        return DB::transaction(function () use (
+            $request,
+            $inventoryItem,
+            $validated
+        ): JsonResponse {
+            // Lock the inventory row to prevent competing status changes.
+            $item = InventoryItem::query()
+                ->whereKey($inventoryItem->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            // Do not create duplicate history entries.
+            if (! $item->is_active) {
+                return response()->json([
+                    'message' => 'Inventory item is already inactive.',
+                ], 409);
+            }
+
+            $now = now();
+
+            // Deactivate the item without changing its stock or cost.
+            $item->is_active = false;
+            $item->save();
+
+            // Record the administrative change separately from stock movements.
+            $history = new InventoryItemStatusHistory();
+
+            $history->inventoryItem()->associate($item);
+            $history->changedBy()->associate($request->user());
+
+            $history->from_status = 'active';
+            $history->to_status = 'inactive';
+            $history->remarks = $validated['remarks'] ?? null;
+            $history->changed_at = $now;
+            $history->save();
+
+            $item->refresh();
+            $history->refresh();
+
+            return response()->json([
+                'message' => 'Inventory item deactivated successfully.',
+                'data' => [
+                    'inventory_item' => [
+                        'id' => $item->id,
+                        'stock_no' => $item->stock_no,
+                        'name' => $item->name,
+                        'is_active' => $item->is_active,
+                        'quantity_on_hand' =>
+                            (string) $item->quantity_on_hand,
+                        'average_unit_cost' =>
+                            (string) $item->average_unit_cost,
+                    ],
+                    'status_history' => [
+                        'id' => $history->id,
+                        'from_status' => $history->from_status,
+                        'to_status' => $history->to_status,
+                        'remarks' => $history->remarks,
+                        'changed_at' =>
+                            $history->changed_at?->toISOString(),
+                        'changed_by_id' => $history->changed_by_id,
+                    ],
+                ],
+            ]);
         });
     }
 
