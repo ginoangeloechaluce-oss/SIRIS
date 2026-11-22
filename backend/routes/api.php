@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\AdminUserController;
 use App\Http\Controllers\Api\ReportController;
 use App\Http\Controllers\Api\InventoryController;
 use App\Http\Controllers\Api\SupplyCatalogController;
@@ -10,6 +11,34 @@ use Illuminate\Support\Facades\Route;
 Route::get('/user', function (Request $request) {
     return $request->user();
 })->middleware(['auth:sanctum', 'active']);
+
+Route::get('/admin/users', [
+    AdminUserController::class,
+    'index',
+])
+    ->middleware(['auth:sanctum', 'active', 'role:system_admin'])
+    ->name('admin.users.index');
+
+Route::post('/admin/users', [
+    AdminUserController::class,
+    'store',
+])
+    ->middleware(['auth:sanctum', 'active', 'role:system_admin'])
+    ->name('admin.users.store');
+
+Route::patch('/admin/users/{user}', [
+    AdminUserController::class,
+    'update',
+])
+    ->middleware(['auth:sanctum', 'active', 'role:system_admin'])
+    ->name('admin.users.update');
+
+Route::patch('/admin/users/{user}/status', [
+    AdminUserController::class,
+    'updateStatus',
+])
+    ->middleware(['auth:sanctum', 'active', 'role:system_admin'])
+    ->name('admin.users.status');
 
 Route::get('/catalog', [SupplyCatalogController::class, 'index'])
     ->middleware(['auth:sanctum', 'active'])
