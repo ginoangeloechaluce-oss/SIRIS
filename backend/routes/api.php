@@ -50,6 +50,13 @@ Route::patch('/requests/{supplyRequest}/decision', [
     ->middleware(['auth:sanctum', 'role:inventory_custodian'])
     ->name('requests.decision');
 
+Route::get('/inventory-items', [
+    InventoryController::class,
+    'index',
+])
+    ->middleware(['auth:sanctum', 'role:inventory_custodian'])
+    ->name('inventory-items.index');
+
 Route::post('/inventory-items/{inventoryItem}/restocks', [
     InventoryController::class,
     'restock',

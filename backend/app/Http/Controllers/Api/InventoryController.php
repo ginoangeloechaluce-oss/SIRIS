@@ -11,7 +11,116 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class InventoryController extends Controller
-{
+{    /**
+     * List inventory items for the Inventory Custodian.
+     *
+     * Includes current stock, costing, and low-stock information.
+     */
+    public function index(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'search' => [
+                'sometimes',
+                'nullable',
+                'string',
+                'max:100',
+            ],
+            'is_active' => [
+                'sometimes',
+                'boolean',
+            ],
+            'per_page' => [
+                'sometimes',
+                'integer',
+                'min:1',
+                'max:100',
+            ],
+        ]);
+
+        $query = InventoryItem::query();
+
+        // Search by stock number, name, or description.
+        $search = trim($validated['search'] ?? '');
+
+        if ($search !== '') {
+            $query->where(
+                function ($builder) use ($search): void {
+                    $pattern = '%' . $search . '%';
+
+                    $builder
+                        ->where('stock_no', 'like', $pattern)
+                        ->orWhere('name', 'like', $pattern)
+                        ->orWhere('description', 'like', $pattern);
+                }
+            );
+        }
+
+        // Allow custodians to view active or inactive inventory records.
+        if (array_key_exists('is_active', $validated)) {
+            $query->where('is_active', $validated['is_active']);
+        }
+
+        // Sort consistently so pagination is predictable.
+        $items = $query
+            ->orderBy('stock_no')
+            ->orderBy('id')
+            ->paginate((int) ($validated['per_page'] ?? 20));
+
+        $data = $items->getCollection()
+            ->map(static function (InventoryItem $item): array {
+                $quantityOnHand = (string) $item->quantity_on_hand;
+                $averageUnitCost = (string) $item->average_unit_cost;
+
+                // Calculate inventory value using decimal arithmetic.
+                $currentInventoryValue = self::roundDecimal(
+                    bcmul(
+                        $quantityOnHand,
+                        $averageUnitCost,
+                        6
+                    ),
+                    2
+                );
+
+                return [
+                    'id' => $item->id,
+                    'stock_no' => $item->stock_no,
+                    'name' => $item->name,
+                    'description' => $item->description,
+                    'unit_of_measure' => $item->unit_of_measure,
+
+                    'quantity_on_hand' => $quantityOnHand,
+                    'average_unit_cost' => $averageUnitCost,
+                    'current_inventory_value' => $currentInventoryValue,
+
+                    'reorder_level' => (string) $item->reorder_level,
+
+                    'is_available' => bccomp(
+                        $quantityOnHand,
+                        '0',
+                        2
+                    ) > 0,
+
+                    'is_low_stock' => bccomp(
+                        $quantityOnHand,
+                        (string) $item->reorder_level,
+                        2
+                    ) <= 0,
+
+                    'is_active' => $item->is_active,
+                ];
+            })
+            ->values();
+
+        return response()->json([
+            'data' => $data,
+            'meta' => [
+                'current_page' => $items->currentPage(),
+                'last_page' => $items->lastPage(),
+                'per_page' => $items->perPage(),
+                'total' => $items->total(),
+            ],
+        ]);
+    }
     /**
      * Record a restock and recalculate the weighted-average unit cost.
      *
