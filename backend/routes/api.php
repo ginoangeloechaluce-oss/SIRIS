@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\InventoryController;
 use App\Http\Controllers\Api\SupplyCatalogController;
 use App\Http\Controllers\Api\SupplyRequestController;
 use Illuminate\Http\Request;
@@ -23,3 +24,10 @@ Route::patch('/requests/{supplyRequest}/decision', [
 ])
     ->middleware(['auth:sanctum', 'role:inventory_custodian'])
     ->name('requests.decision');
+
+Route::post('/inventory-items/{inventoryItem}/restocks', [
+    InventoryController::class,
+    'restock',
+])
+    ->middleware(['auth:sanctum', 'role:inventory_custodian'])
+    ->name('inventory-items.restocks.store');

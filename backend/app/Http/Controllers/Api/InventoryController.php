@@ -1,0 +1,227 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\InventoryItem;
+use App\Models\InventoryMovement;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+class InventoryController extends Controller
+{
+    /**
+     * Record a restock and recalculate the weighted-average unit cost.
+     *
+     * Inventory quantity, average cost, and the movement record are saved
+     * inside one database transaction.
+     */
+    public function restock(
+        Request $request,
+        InventoryItem $inventoryItem
+    ): JsonResponse {
+        $validated = $request->validate([
+            'quantity_received' => [
+                'required',
+                'numeric',
+                'decimal:0,2',
+                'gt:0',
+                'max:9999999999.99',
+            ],
+            'unit_cost' => [
+                'required',
+                'numeric',
+                'decimal:0,4',
+                'min:0',
+                'max:99999999.9999',
+            ],
+            'remarks' => [
+                'nullable',
+                'string',
+                'max:2000',
+            ],
+        ]);
+
+        return DB::transaction(function () use (
+            $request,
+            $inventoryItem,
+            $validated
+        ): JsonResponse {
+            // Lock the inventory record while updating its stock and cost.
+            $item = InventoryItem::query()
+                ->whereKey($inventoryItem->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (! $item->is_active) {
+                return response()->json([
+                    'message' => 'Inactive inventory items cannot be restocked.',
+                ], 409);
+            }
+
+            $quantityReceived = (string) $validated['quantity_received'];
+            $purchaseUnitCost = (string) $validated['unit_cost'];
+
+            $existingQuantity = (string) $item->quantity_on_hand;
+            $existingAverageCost = (string) $item->average_unit_cost;
+
+            // Calculate the new stock balance using decimal arithmetic.
+            $newQuantity = bcadd(
+                $existingQuantity,
+                $quantityReceived,
+                2
+            );
+
+            if (bccomp($newQuantity, '9999999999.99', 2) > 0) {
+                throw ValidationException::withMessages([
+                    'quantity_received' =>
+                        'The resulting stock quantity exceeds the supported limit.',
+                ]);
+            }
+
+            // The purchase value is calculated to six decimal places because
+            // quantity supports two decimals and unit cost supports four.
+            $existingStockValue = bcmul(
+                $existingQuantity,
+                $existingAverageCost,
+                6
+            );
+
+            $receivedStockValue = bcmul(
+                $quantityReceived,
+                $purchaseUnitCost,
+                6
+            );
+
+            $totalReceivedCost = self::roundDecimal(
+                $receivedStockValue,
+                2
+            );
+
+            // inventory_movements.total_cost is DECIMAL(14,2).
+            if (
+                bccomp(
+                    $totalReceivedCost,
+                    '999999999999.99',
+                    2
+                ) > 0
+            ) {
+                throw ValidationException::withMessages([
+                    'quantity_received' =>
+                        'The total restock value exceeds the supported limit.',
+                ]);
+            }
+
+            // When stock remains, combine its current value with the new
+            // receipt's value. If stock is zero, use the new purchase cost.
+            if (bccomp($existingQuantity, '0', 2) === 0) {
+                $newAverageCost = bcadd(
+                    $purchaseUnitCost,
+                    '0',
+                    4
+                );
+            } else {
+                $combinedStockValue = bcadd(
+                    $existingStockValue,
+                    $receivedStockValue,
+                    6
+                );
+
+                $unroundedAverageCost = bcdiv(
+                    $combinedStockValue,
+                    $newQuantity,
+                    10
+                );
+
+                $newAverageCost = self::roundDecimal(
+                    $unroundedAverageCost,
+                    4
+                );
+            }
+
+            // Update protected inventory fields explicitly. We deliberately
+            // do not mass-assign quantity_on_hand or average_unit_cost.
+            $item->quantity_on_hand = $newQuantity;
+            $item->average_unit_cost = $newAverageCost;
+            $item->save();
+
+            // Record the receipt as a separate inventory movement.
+            $movement = new InventoryMovement();
+
+            $movement->inventoryItem()->associate($item);
+            $movement->performedBy()->associate($request->user());
+
+            $movement->movement_type = 'restock';
+            $movement->quantity = $quantityReceived;
+            $movement->unit_cost = $purchaseUnitCost;
+            $movement->total_cost = $totalReceivedCost;
+            $movement->occurred_at = now();
+            $movement->remarks = $validated['remarks'] ?? null;
+            $movement->save();
+
+            $item->refresh();
+            $movement->refresh();
+
+            return response()->json([
+                'message' => 'Inventory restocked successfully.',
+                'data' => [
+                    'inventory_item' => [
+                        'id' => $item->id,
+                        'stock_no' => $item->stock_no,
+                        'name' => $item->name,
+                        'quantity_on_hand' => $item->quantity_on_hand,
+                        'average_unit_cost' => $item->average_unit_cost,
+                    ],
+                    'movement' => [
+                        'id' => $movement->id,
+                        'movement_type' => $movement->movement_type,
+                        'quantity' => $movement->quantity,
+                        'unit_cost' => $movement->unit_cost,
+                        'total_cost' => $movement->total_cost,
+                        'occurred_at' => $movement->occurred_at?->toISOString(),
+                        'remarks' => $movement->remarks,
+                    ],
+                ],
+            ], 201);
+        });
+    }
+
+    /**
+     * Round a non-negative decimal value to the requested number of places.
+     *
+     * BCMath normally truncates results at the requested scale. This helper
+     * implements half-up rounding without converting the value to a float.
+     */
+    private static function roundDecimal(
+        string $value,
+        int $scale
+    ): string {
+        $factor = '1' . str_repeat('0', $scale);
+
+        $scaledValue = bcmul(
+            $value,
+            $factor,
+            $scale + 8
+        );
+
+        $roundedValue = bcadd(
+            $scaledValue,
+            '0.5',
+            $scale + 8
+        );
+
+        $roundedInteger = bcdiv(
+            $roundedValue,
+            '1',
+            0
+        );
+
+        return bcdiv(
+            $roundedInteger,
+            $factor,
+            $scale
+        );
+    }
+}
