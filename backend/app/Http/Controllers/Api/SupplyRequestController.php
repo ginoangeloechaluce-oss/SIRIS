@@ -492,5 +492,65 @@ class SupplyRequestController extends Controller
             ],
         ]);
     }
+    /**
+     * List pending supply requests for the Inventory Custodian.
+     */
+    public function pending(): JsonResponse
+    {
+        $requests = SupplyRequest::query()
+            ->where('status', 'pending')
+            ->with([
+                'requester:id,name',
+                'items',
+            ])
+            ->orderBy('created_at')
+            ->orderBy('id')
+            ->paginate(20);
+
+        $data = $requests->getCollection()
+            ->map(static function (
+                SupplyRequest $supplyRequest
+            ): array {
+                return [
+                    'id' => $supplyRequest->id,
+                    'request_number' => $supplyRequest->request_number,
+                    'purpose' => $supplyRequest->purpose,
+                    'status' => $supplyRequest->status,
+                    'submitted_at' =>
+                        $supplyRequest->created_at?->toISOString(),
+
+                    'requester' => [
+                        'id' => $supplyRequest->requester->id,
+                        'name' => $supplyRequest->requester->name,
+                    ],
+
+                    'items' => $supplyRequest->items
+                        ->map(static fn (
+                            SupplyRequestItem $item
+                        ): array => [
+                            'stock_no' => $item->stock_no_snapshot,
+                            'description' =>
+                                $item->item_description_snapshot,
+                            'unit_of_measure' =>
+                                $item->unit_of_measure_snapshot,
+                            'quantity_requested' =>
+                                (float) $item->quantity_requested,
+                            'remarks' => $item->remarks,
+                        ])
+                        ->values(),
+                ];
+            })
+            ->values();
+
+        return response()->json([
+            'data' => $data,
+            'meta' => [
+                'current_page' => $requests->currentPage(),
+                'last_page' => $requests->lastPage(),
+                'per_page' => $requests->perPage(),
+                'total' => $requests->total(),
+            ],
+        ]);
+    }
 
 }

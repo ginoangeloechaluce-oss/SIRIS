@@ -26,6 +26,13 @@ Route::get('/requests/mine', [
     ->middleware(['auth:sanctum', 'role:requester'])
     ->name('requests.mine');
 
+Route::get('/requests/pending', [
+    SupplyRequestController::class,
+    'pending',
+])
+    ->middleware(['auth:sanctum', 'role:inventory_custodian'])
+    ->name('requests.pending');
+
 Route::patch('/requests/{supplyRequest}/decision', [
     SupplyRequestController::class,
     'decide',
