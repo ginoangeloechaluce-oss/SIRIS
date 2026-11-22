@@ -428,6 +428,69 @@ class SupplyRequestController extends Controller
             ]);
         });
     }
+    /**
+     * List the authenticated requester's own supply requests.
+     */
+    public function mine(Request $request): JsonResponse
+    {
+        $requests = SupplyRequest::query()
+            ->where('requester_id', $request->user()->id)
+            ->with(['items', 'statusHistories'])
+            ->orderByDesc('created_at')
+            ->paginate(20);
 
+        $data = $requests->getCollection()
+            ->map(static function (SupplyRequest $supplyRequest): array {
+                return [
+                    'id' => $supplyRequest->id,
+                    'request_number' => $supplyRequest->request_number,
+                    'purpose' => $supplyRequest->purpose,
+                    'status' => $supplyRequest->status,
+                    'submitted_at' =>
+                        $supplyRequest->created_at?->toISOString(),
+
+                    'items' => $supplyRequest->items
+                        ->map(static fn (
+                            SupplyRequestItem $item
+                        ): array => [
+                            'stock_no' => $item->stock_no_snapshot,
+                            'description' =>
+                                $item->item_description_snapshot,
+                            'unit_of_measure' =>
+                                $item->unit_of_measure_snapshot,
+                            'quantity_requested' =>
+                                (float) $item->quantity_requested,
+                            'quantity_issued' =>
+                                $item->quantity_issued === null
+                                    ? null
+                                    : (float) $item->quantity_issued,
+                            'remarks' => $item->remarks,
+                        ])
+                        ->values(),
+
+                    'status_history' => $supplyRequest->statusHistories
+                        ->sortBy('changed_at')
+                        ->values()
+                        ->map(static fn ($history): array => [
+                            'from_status' => $history->from_status,
+                            'to_status' => $history->to_status,
+                            'remarks' => $history->remarks,
+                            'changed_at' =>
+                                $history->changed_at?->toISOString(),
+                        ]),
+                ];
+            })
+            ->values();
+
+        return response()->json([
+            'data' => $data,
+            'meta' => [
+                'current_page' => $requests->currentPage(),
+                'last_page' => $requests->lastPage(),
+                'per_page' => $requests->perPage(),
+                'total' => $requests->total(),
+            ],
+        ]);
+    }
 
 }
