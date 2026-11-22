@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\ReportController;
 use App\Http\Controllers\Api\InventoryController;
 use App\Http\Controllers\Api\SupplyCatalogController;
 use App\Http\Controllers\Api\SupplyRequestController;
@@ -38,3 +39,10 @@ Route::post('/inventory-items/{inventoryItem}/disposals', [
 ])
     ->middleware(['auth:sanctum', 'role:inventory_custodian'])
     ->name('inventory-items.disposals.store');
+
+Route::get('/reports/monthly', [
+    ReportController::class,
+    'monthly',
+])
+    ->middleware(['auth:sanctum', 'role:inventory_custodian'])
+    ->name('reports.monthly');
