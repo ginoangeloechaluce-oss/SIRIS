@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use Illuminate\Validation\Rule;
 use App\Http\Controllers\Controller;
 use App\Models\InventoryItem;
 use App\Models\InventoryItemStatusHistory;
@@ -13,6 +14,146 @@ use Illuminate\Validation\ValidationException;
 
 class InventoryController extends Controller
 {    /**
+ * Register a new supply in the inventory catalog.
+ *
+ * Initial stock and average cost are controlled by database defaults.
+ * They must not be supplied directly through this endpoint.
+ */
+public function store(Request $request): JsonResponse
+{
+    $validated = $request->validate([
+        'stock_no' => [
+            'required',
+            'string',
+            'max:50',
+            'unique:inventory_items,stock_no',
+        ],
+        'name' => [
+            'required',
+            'string',
+            'max:150',
+        ],
+        'description' => [
+            'sometimes',
+            'nullable',
+            'string',
+        ],
+        'unit_of_measure' => [
+            'required',
+            'string',
+            'max:50',
+        ],
+        'reorder_level' => [
+            'sometimes',
+            'numeric',
+            'decimal:0,2',
+            'min:0',
+            'max:9999999999.99',
+        ],
+    ]);
+
+    // Only explicitly validated catalog fields are accepted.
+    // Stock quantity, average cost, and active status remain
+    // controlled by server-side logic and database defaults.
+    $item = InventoryItem::create($validated);
+    $item->refresh();
+
+    return response()->json([
+        'message' => 'Inventory item created successfully.',
+        'data' => [
+            'id' => $item->id,
+            'stock_no' => $item->stock_no,
+            'name' => $item->name,
+            'description' => $item->description,
+            'unit_of_measure' => $item->unit_of_measure,
+            'quantity_on_hand' => $item->quantity_on_hand,
+            'average_unit_cost' => $item->average_unit_cost,
+            'reorder_level' => $item->reorder_level,
+            'is_active' => $item->is_active,
+            'created_at' => $item->created_at?->toISOString(),
+        ],
+    ], 201);
+}
+
+/**
+ * Update an existing inventory item's catalog information.
+ *
+ * Stock quantity, average cost, and active status cannot be changed
+ * through this endpoint.
+ */
+public function update(
+    Request $request,
+    InventoryItem $inventoryItem
+): JsonResponse {
+    if (! $inventoryItem->is_active) {
+        return response()->json([
+            'message' => 'Inactive inventory items cannot be updated.',
+        ], 409);
+    }
+
+    $validated = $request->validate([
+        'stock_no' => [
+            'sometimes',
+            'required',
+            'string',
+            'max:50',
+            Rule::unique('inventory_items', 'stock_no')
+                ->ignore($inventoryItem->id),
+        ],
+        'name' => [
+            'sometimes',
+            'required',
+            'string',
+            'max:150',
+        ],
+        'description' => [
+            'sometimes',
+            'nullable',
+            'string',
+        ],
+        'unit_of_measure' => [
+            'sometimes',
+            'required',
+            'string',
+            'max:50',
+        ],
+        'reorder_level' => [
+            'sometimes',
+            'numeric',
+            'decimal:0,2',
+            'min:0',
+            'max:9999999999.99',
+        ],
+    ]);
+
+    if (empty($validated)) {
+        return response()->json([
+            'message' => 'At least one editable field must be provided.',
+        ], 422);
+    }
+
+    // Only validated catalog fields can be modified.
+    $inventoryItem->fill($validated);
+    $inventoryItem->save();
+
+    return response()->json([
+        'message' => 'Inventory item updated successfully.',
+        'data' => [
+            'id' => $inventoryItem->id,
+            'stock_no' => $inventoryItem->stock_no,
+            'name' => $inventoryItem->name,
+            'description' => $inventoryItem->description,
+            'unit_of_measure' => $inventoryItem->unit_of_measure,
+            'quantity_on_hand' => $inventoryItem->quantity_on_hand,
+            'average_unit_cost' => $inventoryItem->average_unit_cost,
+            'reorder_level' => $inventoryItem->reorder_level,
+            'is_active' => $inventoryItem->is_active,
+            'updated_at' => $inventoryItem->updated_at?->toISOString(),
+        ],
+    ]);
+}
+
+/**
      * List inventory items for the Inventory Custodian.
      *
      * Includes current stock, costing, and low-stock information.

@@ -64,6 +64,20 @@ Route::get('/inventory-items', [
     ->middleware(['auth:sanctum', 'role:inventory_custodian'])
     ->name('inventory-items.index');
 
+Route::post('/inventory-items', [
+    InventoryController::class,
+    'store',
+])
+    ->middleware(['auth:sanctum', 'role:inventory_custodian'])
+    ->name('inventory-items.store');
+
+Route::patch('/inventory-items/{inventoryItem}', [
+    InventoryController::class,
+    'update',
+])
+    ->middleware(['auth:sanctum', 'role:inventory_custodian'])
+    ->name('inventory-items.update');
+
 Route::delete('/inventory-items/{inventoryItem}', [
     InventoryController::class,
     'deactivate',
