@@ -29,6 +29,29 @@ class AuthenticationTest extends TestCase
         $this->assertAuthenticatedAs($user, 'web');
     }
 
+    public function test_inactive_user_cannot_log_in_with_valid_credentials(): void
+    {
+    $user = User::factory()->create();
+
+    $user->forceFill([
+        'is_active' => false,
+    ])->save();
+
+    $response = $this->postJson('/login', [
+        'email' => $user->email,
+        'password' => 'password',
+    ]);
+
+    $response
+        ->assertUnauthorized()
+        ->assertJsonPath(
+            'message',
+            'The provided email or password is incorrect.'
+        );
+
+    $this->assertGuest('web');
+    }
+
     public function test_login_rejects_an_incorrect_password(): void
     {
         $user = User::factory()->create();

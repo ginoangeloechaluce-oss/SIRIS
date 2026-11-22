@@ -18,7 +18,14 @@ class AuthController extends Controller
             'password' => ['required', 'string'],
         ]);
 
-        if (! Auth::guard('web')->attempt($credentials)) {
+        // Authenticate only accounts that are currently active.
+        $loginCredentials = [
+            'email' => $credentials['email'],
+            'password' => $credentials['password'],
+            'is_active' => true,
+        ];
+
+        if (! Auth::guard('web')->attempt($loginCredentials)) {
             return response()->json([
                 'message' => 'The provided email or password is incorrect.',
             ], 401);
