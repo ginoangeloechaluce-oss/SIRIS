@@ -285,7 +285,7 @@ public function update(
                 'required',
                 'numeric',
                 'decimal:0,4',
-                'min:0',
+                'gt:0',
                 'max:99999999.9999',
             ],
             'remarks' => [
@@ -436,6 +436,84 @@ public function update(
                     ],
                 ],
             ], 201);
+        });
+    }
+
+    /**
+     * Reactivate an inventory item without changing its stock or cost.
+     *
+     * The status change and audit record are saved in one transaction.
+     */
+    public function activate(
+        Request $request,
+        InventoryItem $inventoryItem
+    ): JsonResponse {
+        $validated = $request->validate([
+            'remarks' => [
+                'sometimes',
+                'nullable',
+                'string',
+                'max:2000',
+            ],
+        ]);
+
+        return DB::transaction(function () use (
+            $request,
+            $inventoryItem,
+            $validated
+        ): JsonResponse {
+            $item = InventoryItem::query()
+                ->whereKey($inventoryItem->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($item->is_active) {
+                return response()->json([
+                    'message' => 'Inventory item is already active.',
+                ], 409);
+            }
+
+            $now = now();
+
+            $item->is_active = true;
+            $item->save();
+
+            $history = new InventoryItemStatusHistory();
+            $history->inventoryItem()->associate($item);
+            $history->changedBy()->associate($request->user());
+            $history->from_status = 'inactive';
+            $history->to_status = 'active';
+            $history->remarks = $validated['remarks'] ?? null;
+            $history->changed_at = $now;
+            $history->save();
+
+            $item->refresh();
+            $history->refresh();
+
+            return response()->json([
+                'message' => 'Inventory item activated successfully.',
+                'data' => [
+                    'inventory_item' => [
+                        'id' => $item->id,
+                        'stock_no' => $item->stock_no,
+                        'name' => $item->name,
+                        'is_active' => $item->is_active,
+                        'quantity_on_hand' =>
+                            (string) $item->quantity_on_hand,
+                        'average_unit_cost' =>
+                            (string) $item->average_unit_cost,
+                    ],
+                    'status_history' => [
+                        'id' => $history->id,
+                        'from_status' => $history->from_status,
+                        'to_status' => $history->to_status,
+                        'remarks' => $history->remarks,
+                        'changed_at' =>
+                            $history->changed_at?->toISOString(),
+                        'changed_by_id' => $history->changed_by_id,
+                    ],
+                ],
+            ]);
         });
     }
 

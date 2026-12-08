@@ -36,3 +36,19 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local TLS certificates and private keys
+/docker/nginx/certs/
+
+# Temporary source backups and editor artifacts
+*.before-*
+*.bak
+*.pre-*
+*:Zone.Identifier
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Runtime logs
+/logs/

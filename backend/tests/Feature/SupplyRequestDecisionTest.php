@@ -196,6 +196,115 @@ class SupplyRequestDecisionTest extends TestCase
         );
     }
 
+    public function test_release_rolls_back_when_movement_creation_fails(): void
+    {
+        $requester = User::factory()->create();
+        $custodian = $this->createCustodian();
+
+        $paper = $this->createInventoryItem(
+            'D020-C',
+            'Rollback Test Paper',
+            'Ream',
+            20,
+            true,
+            4.00
+        );
+
+        $pen = $this->createInventoryItem(
+            'D021-C',
+            'Rollback Test Pen',
+            'Piece',
+            50,
+            true,
+            1.50
+        );
+
+        $supplyRequest = $this->createPendingRequest($requester, [
+            ['item' => $paper, 'quantity' => 3],
+            ['item' => $pen, 'quantity' => 2],
+        ]);
+
+        $failOnce = true;
+
+        InventoryMovement::creating(
+            function (InventoryMovement $movement) use (
+                &$failOnce,
+                $pen
+            ): void {
+                if (
+                    $failOnce
+                    && $movement->movement_type === 'release'
+                    && (int) $movement->inventory_item_id === $pen->id
+                ) {
+                    $failOnce = false;
+
+                    throw new \RuntimeException(
+                        'Simulated release movement write failure.'
+                    );
+                }
+            }
+        );
+
+        $response = null;
+        $caughtException = null;
+
+        try {
+            $response = $this->decideAs($custodian, $supplyRequest, [
+                'decision' => 'release',
+            ]);
+        } catch (\Throwable $exception) {
+            $caughtException = $exception;
+        }
+
+        $this->assertFalse(
+            $failOnce,
+            'The simulated release movement failure was not triggered.'
+        );
+
+        if ($caughtException !== null) {
+            $this->assertSame(
+                'Simulated release movement write failure.',
+                $caughtException->getMessage()
+            );
+        }
+
+        if ($response !== null) {
+            $response->assertServerError();
+        }
+
+        // Both stock balances must remain unchanged.
+        $this->assertSame(
+            20.0,
+            (float) $paper->fresh()->quantity_on_hand
+        );
+
+        $this->assertSame(
+            50.0,
+            (float) $pen->fresh()->quantity_on_hand
+        );
+
+        // The request must remain pending and unreleased.
+        $freshRequest = $supplyRequest->fresh();
+
+        $this->assertSame('pending', $freshRequest->status);
+        $this->assertNull($freshRequest->released_by_id);
+        $this->assertNull($freshRequest->released_at);
+
+        // The first movement must also have been rolled back.
+        $this->assertDatabaseCount('inventory_movements', 0);
+
+        // Only the original submission history should remain.
+        $this->assertDatabaseCount('request_status_histories', 1);
+
+        // Request lines must not retain partial release updates.
+        foreach ($supplyRequest->items as $requestItem) {
+            $freshItem = $requestItem->fresh();
+
+            $this->assertNull($freshItem->stock_available);
+            $this->assertNull($freshItem->quantity_issued);
+        }
+    }
+
     public function test_insufficient_stock_prevents_the_entire_release(): void
     {
         $requester = User::factory()->create();

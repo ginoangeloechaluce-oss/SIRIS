@@ -318,6 +318,65 @@ class InventoryDisposalTest extends TestCase
         ]);
     }
 
+    public function test_disposal_rolls_back_when_movement_creation_fails(): void
+    {
+        $custodian = $this->createCustodian();
+        $item = $this->createInventoryItem(
+            'D009-C',
+            'Rollback Test Supply',
+            'Piece',
+            10,
+            true,
+            5
+        );
+
+        $failOnce = true;
+
+        InventoryMovement::creating(
+            function (InventoryMovement $movement) use (&$failOnce, $item): void {
+                if (
+                    $failOnce
+                    && (int) $movement->inventory_item_id === $item->id
+                    && $movement->movement_type === 'disposal'
+                ) {
+                    $failOnce = false;
+                    throw new \RuntimeException('Simulated disposal movement write failure.');
+                }
+            }
+        );
+
+        $response = null;
+        $caughtException = null;
+
+        try {
+            $response = $this->disposeAs($custodian, $item, [
+                'quantity_disposed' => 3, 'remarks' => 'Simulated rollback test.',
+            ]);
+        } catch (\Throwable $exception) {
+            $caughtException = $exception;
+        }
+
+        $this->assertFalse(
+            $failOnce,
+            'The simulated movement-creation failure was not triggered.'
+        );
+
+        if ($caughtException !== null) {
+            $this->assertSame(
+                'Simulated disposal movement write failure.',
+                $caughtException->getMessage()
+            );
+        }
+
+        if ($response !== null) {
+            $response->assertServerError();
+        }
+
+        $this->assertSame(10.0, (float) $item->fresh()->quantity_on_hand);
+        $this->assertSame(5.0, (float) $item->fresh()->average_unit_cost);
+        $this->assertDatabaseCount('inventory_movements', 0);
+    }
+
     private function disposeAs(
         User $user,
         InventoryItem $item,

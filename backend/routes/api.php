@@ -108,6 +108,13 @@ Route::patch('/inventory-items/{inventoryItem}', [
     ->middleware(['auth:sanctum', 'active', 'role:inventory_custodian'])
     ->name('inventory-items.update');
 
+Route::post('/inventory-items/{inventoryItem}/activate', [
+    InventoryController::class,
+    'activate',
+])
+    ->middleware(['auth:sanctum', 'active', 'role:inventory_custodian'])
+    ->name('inventory-items.activate');
+
 Route::delete('/inventory-items/{inventoryItem}', [
     InventoryController::class,
     'deactivate',

@@ -317,6 +317,65 @@ class InventoryRestockTest extends TestCase
         $this->assertDatabaseCount('inventory_movements', 0);
     }
 
+    public function test_restock_rolls_back_when_movement_creation_fails(): void
+    {
+        $custodian = $this->createCustodian();
+        $item = $this->createInventoryItem(
+            'R009-C',
+            'Rollback Test Supply',
+            'Piece',
+            10,
+            true,
+            5
+        );
+
+        $failOnce = true;
+
+        InventoryMovement::creating(
+            function (InventoryMovement $movement) use (&$failOnce, $item): void {
+                if (
+                    $failOnce
+                    && (int) $movement->inventory_item_id === $item->id
+                    && $movement->movement_type === 'restock'
+                ) {
+                    $failOnce = false;
+                    throw new \RuntimeException('Simulated restock movement write failure.');
+                }
+            }
+        );
+
+        $response = null;
+        $caughtException = null;
+
+        try {
+            $response = $this->restockAs($custodian, $item, [
+                'quantity_received' => 5, 'unit_cost' => 10,
+            ]);
+        } catch (\Throwable $exception) {
+            $caughtException = $exception;
+        }
+
+        $this->assertFalse(
+            $failOnce,
+            'The simulated movement-creation failure was not triggered.'
+        );
+
+        if ($caughtException !== null) {
+            $this->assertSame(
+                'Simulated restock movement write failure.',
+                $caughtException->getMessage()
+            );
+        }
+
+        if ($response !== null) {
+            $response->assertServerError();
+        }
+
+        $this->assertSame(10.0, (float) $item->fresh()->quantity_on_hand);
+        $this->assertSame(5.0, (float) $item->fresh()->average_unit_cost);
+        $this->assertDatabaseCount('inventory_movements', 0);
+    }
+
     private function restockAs(
         User $user,
         InventoryItem $item,

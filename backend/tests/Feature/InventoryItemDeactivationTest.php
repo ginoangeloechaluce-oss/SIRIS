@@ -219,7 +219,6 @@ class InventoryItemDeactivationTest extends TestCase
         $custodian = $this->createCustodian();
 
         $this->actingAs($custodian, 'web')
-            ->withHeader('Origin', 'http://localhost:8080')
             ->deleteJson('/api/inventory-items/999999')
             ->assertNotFound();
 
@@ -255,13 +254,181 @@ class InventoryItemDeactivationTest extends TestCase
         );
     }
 
+    public function test_guest_cannot_activate_inventory_item(): void
+    {
+        $item = $this->createInventoryItem(
+            'AC001-C',
+            'Synthetic Bond Paper',
+            '25.50',
+            '87.1234',
+            false
+        );
+
+        $this->postJson(
+            "/api/inventory-items/{$item->id}/activate"
+        )->assertUnauthorized();
+
+        $this->assertFalse($item->fresh()->is_active);
+        $this->assertDatabaseCount('inventory_item_status_histories', 0);
+    }
+
+    public function test_requester_cannot_activate_inventory_item(): void
+    {
+        $requester = User::factory()->create();
+
+        $item = $this->createInventoryItem(
+            'AC002-C',
+            'Synthetic Ballpen',
+            '50.00',
+            '5.0000',
+            false
+        );
+
+        $this->activateAs($requester, $item)->assertForbidden();
+
+        $this->assertFalse($item->fresh()->is_active);
+        $this->assertDatabaseCount('inventory_item_status_histories', 0);
+    }
+
+    public function test_custodian_can_activate_item_without_changing_stock_or_cost(): void
+    {
+        $custodian = $this->createCustodian();
+
+        $item = $this->createInventoryItem(
+            'AC003-C',
+            'Synthetic Specialty Paper',
+            '25.50',
+            '87.1234',
+            false
+        );
+
+        $response = $this->activateAs(
+            $custodian,
+            $item,
+            ['remarks' => 'Returned to the active supply catalog.']
+        );
+
+        $response
+            ->assertOk()
+            ->assertJsonPath(
+                'message',
+                'Inventory item activated successfully.'
+            )
+            ->assertJsonPath('data.inventory_item.id', $item->id)
+            ->assertJsonPath('data.inventory_item.is_active', true)
+            ->assertJsonPath('data.inventory_item.quantity_on_hand', '25.50')
+            ->assertJsonPath('data.inventory_item.average_unit_cost', '87.1234')
+            ->assertJsonPath('data.status_history.from_status', 'inactive')
+            ->assertJsonPath('data.status_history.to_status', 'active')
+            ->assertJsonPath('data.status_history.changed_by_id', $custodian->id)
+            ->assertJsonPath(
+                'data.status_history.remarks',
+                'Returned to the active supply catalog.'
+            );
+
+        $this->assertTrue($item->fresh()->is_active);
+
+        $this->assertDatabaseHas('inventory_items', [
+            'id' => $item->id,
+            'is_active' => true,
+            'quantity_on_hand' => '25.50',
+            'average_unit_cost' => '87.1234',
+        ]);
+
+        $this->assertDatabaseHas('inventory_item_status_histories', [
+            'inventory_item_id' => $item->id,
+            'changed_by_id' => $custodian->id,
+            'from_status' => 'inactive',
+            'to_status' => 'active',
+            'remarks' => 'Returned to the active supply catalog.',
+        ]);
+
+        $this->assertDatabaseCount('inventory_item_status_histories', 1);
+        $this->assertDatabaseCount('inventory_movements', 0);
+    }
+
+    public function test_repeated_activation_does_not_create_duplicate_history(): void
+    {
+        $custodian = $this->createCustodian();
+
+        $item = $this->createInventoryItem(
+            'AC004-C',
+            'Synthetic Folder',
+            '10.00',
+            '12.5000',
+            false
+        );
+
+        $this->activateAs($custodian, $item)->assertOk();
+
+        $this->activateAs($custodian, $item)
+            ->assertStatus(409)
+            ->assertJsonPath(
+                'message',
+                'Inventory item is already active.'
+            );
+
+        $this->assertTrue($item->fresh()->is_active);
+        $this->assertDatabaseCount('inventory_item_status_histories', 1);
+
+        $this->assertDatabaseHas('inventory_item_status_histories', [
+            'inventory_item_id' => $item->id,
+            'changed_by_id' => $custodian->id,
+            'from_status' => 'inactive',
+            'to_status' => 'active',
+        ]);
+    }
+
+    public function test_nonexistent_inventory_item_activation_returns_not_found(): void
+    {
+        $custodian = $this->createCustodian();
+
+        $this->activateAs($custodian, new InventoryItem())
+            ->assertNotFound();
+
+        $this->assertDatabaseCount('inventory_item_status_histories', 0);
+    }
+
+    public function test_invalid_activation_remarks_are_rejected(): void
+    {
+        $custodian = $this->createCustodian();
+
+        $item = $this->createInventoryItem(
+            'AC005-C',
+            'Synthetic Envelope',
+            '100.00',
+            '1.5000',
+            false
+        );
+
+        $this->activateAs($custodian, $item, [
+            'remarks' => str_repeat('x', 2001),
+        ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['remarks']);
+
+        $this->assertFalse($item->fresh()->is_active);
+        $this->assertDatabaseCount('inventory_item_status_histories', 0);
+    }
+
+    private function activateAs(
+        User $user,
+        InventoryItem $item,
+        array $payload = []
+    ) {
+        return $this->actingAs($user, 'web')
+            ->postJson(
+                "/api/inventory-items/{$item->id}/activate",
+                $payload
+            );
+    }
+
     private function deactivateAs(
         User $user,
         InventoryItem $item,
         array $payload = []
     ) {
         return $this->actingAs($user, 'web')
-            ->withHeader('Origin', 'http://localhost:8080')
             ->deleteJson(
                 "/api/inventory-items/{$item->id}",
                 $payload
